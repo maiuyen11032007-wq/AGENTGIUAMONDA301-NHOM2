@@ -346,7 +346,7 @@ export async function inspectUploadedFilesLocal(files: FileList): Promise<Upload
     throw new Error("Không tìm thấy tệp CSV giao dịch nào (chỉ thấy bảng danh mục/cấu hình).");
   }
 
-  const defaultRefsUsed = ["units.csv", "items.csv", "parties.csv", "targets.csv"].filter((r) => !parsedRefs[r]);
+  const defaultRefsUsed = ["units.csv", "items.csv", "parties.csv", "targets.csv", "events.csv"].filter((r) => !parsedRefs[r]);
 
   return {
     run_id: `local_${Date.now().toString(36)}`,
@@ -366,11 +366,12 @@ async function loadRefTable(bundle: UploadedCsvBundle, fname: string) {
 }
 
 export async function processUploadedLocally(bundle: UploadedCsvBundle) {
-  const [unitsTbl, itemsTbl, partiesTbl, targetsTbl] = await Promise.all([
+  const [unitsTbl, itemsTbl, partiesTbl, targetsTbl, eventsTbl] = await Promise.all([
     loadRefTable(bundle, "units.csv"),
     loadRefTable(bundle, "items.csv"),
     loadRefTable(bundle, "parties.csv"),
     loadRefTable(bundle, "targets.csv"),
+    loadRefTable(bundle, "events.csv").catch(() => ({ header: [], rows: [] })),
   ]);
 
   const toMap = (tbl: { header: string[]; rows: string[][] }, keyCol: string) => {
@@ -390,6 +391,21 @@ export async function processUploadedLocally(bundle: UploadedCsvBundle) {
   const unitsMap = toMap(unitsTbl, "store_id");
   const itemsMap = toMap(itemsTbl, "product_id");
   const partiesMap = toMap(partiesTbl, "customer_id");
+
+  // Aggregate events.csv to 1 row per record_id (event_count, has_support)
+  const evIdx: Record<string, number> = {};
+  eventsTbl.header.forEach((h, i) => (evIdx[h] = i));
+  const eventsByRecord = new Map<string, { count: number; hasSupport: boolean }>();
+  const eventsRawRows = eventsTbl.rows.length;
+  eventsTbl.rows.forEach((r) => {
+    const rid = (r[evIdx["record_id"]] ?? "").trim().toUpperCase();
+    if (!rid) return;
+    const etype = (r[evIdx["event_type"]] ?? "").trim().toUpperCase();
+    const cur = eventsByRecord.get(rid) || { count: 0, hasSupport: false };
+    cur.count += 1;
+    if (etype === "SUPPORT" || etype === "") cur.hasSupport = true;
+    eventsByRecord.set(rid, cur);
+  });
 
   const targetIdx: Record<string, number> = {};
   targetsTbl.header.forEach((h, i) => (targetIdx[h] = i));
@@ -500,23 +516,70 @@ export async function processUploadedLocally(bundle: UploadedCsvBundle) {
     });
   }
 
-  // Monthly-unit KPI aggregation + targets
+  // Monthly-unit KPI aggregation + targets + unit_name/region/gross_margin/target_achievement_rate/support
   const muMap = new Map<string, any>();
   cleanRows.forEach((r) => {
+    const ev = eventsByRecord.get(r.record_id);
+    r.event_count = ev ? ev.count : 0;
+    r.has_support = Boolean(ev?.hasSupport);
+
     const key = `${r.month}__${r.store_id}`;
     if (!muMap.has(key)) {
-      muMap.set(key, { month: r.month, store_id: r.store_id, total_transactions: 0, completed_transactions: 0, revenue: 0, gross_cost: 0, gross_profit: 0, revenue_target: targetsMap.get(key) ?? null });
+      const u = unitsMap.get(r.store_id);
+      muMap.set(key, {
+        month: r.month,
+        store_id: r.store_id,
+        unit_name: u?.unit_name || "",
+        region: u?.region || r.region || "",
+        total_transactions: 0,
+        completed_transactions: 0,
+        completed_with_support: 0,
+        revenue: 0,
+        gross_cost: 0,
+        gross_profit: 0,
+        revenue_target: targetsMap.get(key) ?? null,
+        gross_margin: 0,
+        target_achievement_rate: 0,
+      });
     }
     const m = muMap.get(key);
     m.total_transactions++;
-    if (r.status === "COMPLETED") m.completed_transactions++;
+    if (r.status === "COMPLETED") {
+      m.completed_transactions++;
+      if (r.has_support) m.completed_with_support++;
+    }
     m.revenue += r.revenue;
     m.gross_cost += r.gross_cost;
     m.gross_profit += r.gross_profit;
   });
-  const monthlyUnitRows = Array.from(muMap.values());
+  const monthlyUnitRows = Array.from(muMap.values()).map((m) => ({
+    ...m,
+    gross_margin: m.revenue > 0 ? m.gross_profit / m.revenue : 0,
+    target_achievement_rate: m.revenue_target && m.revenue_target > 0 ? m.revenue / m.revenue_target : 0,
+  }));
 
   const completed = cleanRows.filter((x) => x.status === "COMPLETED");
+  const completedWithSupport = completed.filter((x) => x.has_support).length;
+  const warrantyRate = eventsRawRows > 0 && completed.length > 0 ? completedWithSupport / completed.length : null;
+
+  // Warranty contact rate by category
+  const catWarMap = new Map<string, { category: string; completed_transactions: number; completed_with_support: number }>();
+  completed.forEach((r) => {
+    const cat = r.category || "UNKNOWN";
+    const cur = catWarMap.get(cat) || { category: cat, completed_transactions: 0, completed_with_support: 0 };
+    cur.completed_transactions++;
+    if (r.has_support) cur.completed_with_support++;
+    catWarMap.set(cat, cur);
+  });
+  const warrantyContactByCategory =
+    eventsRawRows > 0
+      ? Array.from(catWarMap.values())
+          .map((c) => ({
+            ...c,
+            warranty_contact_rate: c.completed_transactions > 0 ? c.completed_with_support / c.completed_transactions : 0,
+          }))
+          .sort((a, b) => b.warranty_contact_rate - a.warranty_contact_rate)
+      : [];
   const sumR = cleanRows.reduce((a, b) => a + b.revenue, 0);
   const sumG = cleanRows.reduce((a, b) => a + b.gross_profit, 0);
   const sumTarget = monthlyUnitRows.reduce((a, b) => a + (b.revenue_target ?? 0), 0);
@@ -569,6 +632,21 @@ export async function processUploadedLocally(bundle: UploadedCsvBundle) {
 
   const chDecomp = decompDim("channel");
   const catDecomp = decompDim("category");
+  const regDecomp = decompDim("region");
+  const segDecomp = decompDim("segment");
+
+  const q3Comp = q3Rows.filter((r) => r.status === "COMPLETED");
+  const q4Comp = q4Rows.filter((r) => r.status === "COMPLETED");
+  const q3Aov = q3Comp.length > 0 ? q3Rev / q3Comp.length : null;
+  const q4Aov = q4Comp.length > 0 ? q4Rev / q4Comp.length : null;
+  const q3Mu = monthlyUnitRows.filter((m) => q3Months.has(m.month));
+  const q4Mu = monthlyUnitRows.filter((m) => q4Months.has(m.month));
+  const q3Tgt = q3Mu.reduce((s, m) => s + (m.revenue_target ?? 0), 0);
+  const q4Tgt = q4Mu.reduce((s, m) => s + (m.revenue_target ?? 0), 0);
+  const q3TgtRate = q3Tgt > 0 ? q3Mu.reduce((s, m) => s + (m.revenue_target ? m.revenue : 0), 0) / q3Tgt : null;
+  const q4TgtRate = q4Tgt > 0 ? q4Mu.reduce((s, m) => s + (m.revenue_target ? m.revenue : 0), 0) / q4Tgt : null;
+  const q3War = eventsRawRows > 0 && q3Comp.length > 0 ? q3Comp.filter((r) => r.has_support).length / q3Comp.length : null;
+  const q4War = eventsRawRows > 0 && q4Comp.length > 0 ? q4Comp.filter((r) => r.has_support).length / q4Comp.length : null;
   const svgCharts = completed.length > 0 ? buildSvgCharts(completed, monthlyUnitRows) : {};
 
   // Build quarantine reasons SVG bar chart
@@ -638,10 +716,11 @@ export async function processUploadedLocally(bundle: UploadedCsvBundle) {
       quarantine_reasons: reasonCounts,
       clean_status_counts: statusCounts,
       join_stats: {
-        events_raw_rows: 0,
-        events_unique_record_ids: 0,
+        events_raw_rows: eventsRawRows,
+        events_unique_record_ids: eventsByRecord.size,
         pre_join_tx_count: cleanRows.length,
         post_target_tx_count: cleanRows.length,
+        pre_join_revenue_sum: sumR,
         post_target_rev_sum: sumR,
         monthly_unit_rows: monthlyUnitRows.length,
       },
@@ -680,14 +759,18 @@ export async function processUploadedLocally(bundle: UploadedCsvBundle) {
         gross_margin: { name: "Biên lợi nhuận gộp", value: sumR > 0 ? sumG / sumR : null, formula: "SUM(g) / SUM(r)", unit: "Tỷ lệ (%)", grain: "Tổng hợp danh mục", numerator: sumG, denominator: sumR, zero_denom_handling: "NA khi SUM(r)=0", business_meaning: "Hiệu quả sinh lời trên doanh thu." },
         avg_completed_tx_value: { name: "Giá trị giao dịch BQ (AOV)", value: completed.length > 0 ? sumR / completed.length : null, formula: "SUM(r) / COUNT(COMPLETED)", unit: "VNĐ", grain: "COMPLETED", numerator: sumR, denominator: completed.length, zero_denom_handling: "NA khi COUNT=0", business_meaning: "Giá trị trung bình mỗi đơn hoàn tất." },
         target_achievement_rate: { name: "Tỷ lệ hoàn thành chỉ tiêu", value: sumTarget > 0 ? sumRWithTarget / sumTarget : null, formula: "SUM(r) / SUM(revenue_target)", unit: "Tỷ lệ (%)", grain: "Tháng × Cửa hàng", numerator: sumRWithTarget, denominator: sumTarget, zero_denom_handling: "Trả về NA khi chưa có chỉ tiêu", business_meaning: "Mức độ hoàn thành kế hoạch doanh thu." },
-        warranty_contact_rate: { name: "Tỷ lệ liên hệ bảo hành", value: null, formula: "COUNT(SUPPORT) / COUNT(COMPLETED)", unit: "Tỷ lệ (%)", grain: "COMPLETED", numerator: 0, denominator: completed.length, zero_denom_handling: "Trả về NA khi chưa có events.csv", business_meaning: "Tần suất tương tác bảo hành/hỗ trợ." },
+        warranty_contact_rate: { name: "Tỷ lệ liên hệ bảo hành", value: warrantyRate, formula: "COUNT(SUPPORT) / COUNT(COMPLETED)", unit: "Tỷ lệ (%)", grain: "COMPLETED", numerator: completedWithSupport, denominator: completed.length, zero_denom_handling: "Trả về NA khi chưa có events.csv", business_meaning: "Tần suất tương tác bảo hành/hỗ trợ." },
       },
       q3_vs_q4: {
         revenue: { q3: q3Rev, q4: q4Rev, abs_change: q4Rev - q3Rev, pct_change: q3Rev > 0 ? (q4Rev - q3Rev) / q3Rev : null },
         gross_profit: { q3: q3Gp, q4: q4Gp, abs_change: totalGpDelta, pct_change: q3Gp !== 0 ? totalGpDelta / q3Gp : null },
         gross_margin: { q3: q3Rev > 0 ? q3Gp / q3Rev : null, q4: q4Rev > 0 ? q4Gp / q4Rev : null },
+        aov: { q3: q3Aov, q4: q4Aov, abs_change: q3Aov !== null && q4Aov !== null ? q4Aov - q3Aov : null, pct_change: q3Aov && q4Aov !== null ? (q4Aov - q3Aov) / q3Aov : null },
+        target_achievement: { q3: q3TgtRate, q4: q4TgtRate, abs_change: q3TgtRate !== null && q4TgtRate !== null ? q4TgtRate - q3TgtRate : null },
+        warranty_contact_rate: { q3: q3War, q4: q4War, abs_change: q3War !== null && q4War !== null ? q4War - q3War : null },
       },
-      decompositions: { channel: chDecomp, category: catDecomp },
+      decompositions: { channel: chDecomp, category: catDecomp, region: regDecomp, segment: segDecomp },
+      warranty_contact_by_category: warrantyContactByCategory,
       insights,
       actions,
     },
